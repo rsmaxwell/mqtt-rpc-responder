@@ -31,7 +31,7 @@ class GetPagesHandlerTests {
                 List.of());
 
         assertNotNull(response);
-        assertEquals(Status.OK, response.status());
+        assertEquals(Status.success(), response.status());
         assertFalse(response.quit());
     }
 
@@ -64,7 +64,7 @@ class GetPagesHandlerTests {
 
         assertEquals(
                 new Response(
-                        Status.OK,
+                        Status.success(),
                         "[ 'one', 'two', 'three' ]",
                         false),
                 response);

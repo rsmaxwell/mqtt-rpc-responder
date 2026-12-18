@@ -21,6 +21,7 @@ import org.slf4j.Logger;
 
 import com.rsmaxwell.mqtt.rpc.common.Response;
 import com.rsmaxwell.mqtt.rpc.common.Status;
+import com.rsmaxwell.mqtt.rpc.exceptions.RpcStatusException;
 
 /**
  * 0082-DEF: requests and replies carry passwords and tokens; none may reach a log line, at any
@@ -32,6 +33,7 @@ class RequestLoggingTest {
 	private static final String CANARY_TOKEN = "CANARY-token-0082";
 	private static final String REPLY_TOPIC = "diaries/rpc/diaries-editor-1797535093460/response";
 	private static final String CORRELATION = "68f2945f-fa83-4be9-80f4-2c46c3b2d67d";
+	private static final String EXCEPTION_TEXT = "jdbc failed near SELECT secret-0088";
 
 	/** One captured log call: logger name, level and the rendered text with all arguments. */
 	record Line(String logger, String level, String text) {
@@ -128,7 +130,28 @@ class RequestLoggingTest {
 	static final class FailingHandler extends RequestHandler {
 		@Override
 		public Response handleRequest(Object ctx, Map<String, Object> args, List<UserProperty> userProperties) {
-			return Response.status(Status.INTERNAL_ERROR, "database\nfailed " + "x".repeat(300));
+			return Response.refusal(Status.INTERNAL_ERROR, "databaseFailed", "database\nfailed " + "x".repeat(300));
+		}
+	}
+
+	static final class ThrowingHandler extends RequestHandler {
+		@Override
+		public Response handleRequest(Object ctx, Map<String, Object> args, List<UserProperty> userProperties) {
+			throw new IllegalStateException(EXCEPTION_TEXT);
+		}
+	}
+
+	static final class RefusingHandler extends RequestHandler {
+		@Override
+		public Response handleRequest(Object ctx, Map<String, Object> args, List<UserProperty> userProperties) {
+			throw RpcStatusException.conflict("fragmentChanged", "42");
+		}
+	}
+
+	static final class UnexpectedHandler extends RequestHandler {
+		@Override
+		public Response handleRequest(Object ctx, Map<String, Object> args, List<UserProperty> userProperties) {
+			throw RpcStatusException.unexpected(new IllegalStateException(EXCEPTION_TEXT));
 		}
 	}
 
@@ -140,6 +163,9 @@ class RequestLoggingTest {
 		handler.putHandler("signin", new SigninHandler());
 		handler.putHandler("health", new HealthHandler());
 		handler.putHandler("failing", new FailingHandler());
+		handler.putHandler("throwing", new ThrowingHandler());
+		handler.putHandler("refusing", new RefusingHandler());
+		handler.putHandler("unexpected", new UnexpectedHandler());
 		return handler;
 	}
 
@@ -196,10 +222,11 @@ class RequestLoggingTest {
 
 		String reply = new String(publisher.replies.get(0).getPayload(), StandardCharsets.UTF_8);
 		assertFalse(reply.contains(CANARY_PASSWORD), reply);
-		assertTrue(reply.contains(MessageHandler.UNDECODABLE_REQUEST), reply);
+		assertEquals("{\"code\":400,\"reason\":\"requestUndecodable\",\"values\":[]}", statusOf(publisher));
 		capture.assertNoneContain(CANARY_PASSWORD);
 		assertTrue(capture.at("info").get(0).text().contains("RPC ? client=diaries-editor-1797535093460"));
-		assertTrue(capture.at("info").get(0).text().contains("status=400 \"" + MessageHandler.UNDECODABLE_REQUEST + "\""));
+		assertTrue(capture.at("info").get(0).text().contains("status=400 requestUndecodable in="),
+				capture.at("info").toString());
 	}
 
 	@Test
@@ -223,10 +250,10 @@ class RequestLoggingTest {
 		List<Line> warn = capture.at("warn");
 		assertEquals(1, warn.size(), capture.lines.toString());
 		String line = warn.get(0).text();
-		assertTrue(line.contains("status=500 \"database failed xxx"), line);
+		assertTrue(line.contains("status=500 databaseFailed [database failed xxx"), line);
 		assertFalse(line.contains("\n"), line);
-		assertTrue(line.contains("...\""), "reason shortened: " + line);
-		assertTrue(MessageHandler.sanitiseReason("x".repeat(500)).length() <= MessageHandler.MAX_REASON_LENGTH + 3);
+		assertTrue(line.contains("...]"), "value shortened: " + line);
+		assertTrue(MessageHandler.sanitiseValue("x".repeat(500)).length() <= MessageHandler.MAX_VALUE_LENGTH + 3);
 	}
 
 	@Test
@@ -263,5 +290,75 @@ class RequestLoggingTest {
 		assertEquals("signin", MessageHandler.safeFunction("signin"));
 		assertEquals("?", MessageHandler.safeFunction("sign in"));
 		assertEquals("?", MessageHandler.safeFunction(null));
+	}
+
+	private static String statusOf(RecordingPublisher publisher) {
+		for (UserProperty p : publisher.replies.get(0).getProperties().getUserProperties()) {
+			if (p.getKey().equals("status")) {
+				return p.getValue();
+			}
+		}
+		return null;
+	}
+
+	// ----- 0088-FEAT: reasons ------------------------------------------------------------------------
+
+	@Test
+	void aSuccessfulReplyHasTheSuccessReason() throws Exception {
+		RecordingPublisher publisher = new RecordingPublisher();
+		handler(publisher).messageArrived("diaries/rpc/request", request("{\"function\":\"health\",\"args\":{}}"));
+		assertEquals("{\"code\":200,\"reason\":\"success\",\"values\":[]}", statusOf(publisher));
+		assertEquals("{\"status\":\"UP\"}", new String(publisher.replies.get(0).getPayload(), StandardCharsets.UTF_8));
+	}
+
+	@Test
+	void aRefusalSendsItsCodeAndValuesAndNoPayloadData() throws Exception {
+		RecordingPublisher publisher = new RecordingPublisher();
+		handler(publisher).messageArrived("diaries/rpc/request", request("{\"function\":\"refusing\",\"args\":{}}"));
+		assertEquals("{\"code\":409,\"reason\":\"fragmentChanged\",\"values\":[\"42\"]}", statusOf(publisher));
+		assertEquals("null", new String(publisher.replies.get(0).getPayload(), StandardCharsets.UTF_8));
+		assertTrue(capture.at("info").get(0).text().contains("status=409 fragmentChanged [42] in="),
+				capture.at("info").toString());
+		assertTrue(capture.at("error").isEmpty(), capture.lines.toString());
+	}
+
+	@Test
+	void anUnhandledExceptionIsAnUnexpectedErrorWithTheCorrelationReference() throws Exception {
+		RecordingPublisher publisher = new RecordingPublisher();
+		handler(publisher).messageArrived("diaries/rpc/request", request("{\"function\":\"throwing\",\"args\":{}}"));
+		String status = statusOf(publisher);
+		assertEquals("{\"code\":500,\"reason\":\"unexpectedError\",\"values\":[\"68f2945f\"]}", status);
+		String payload = new String(publisher.replies.get(0).getPayload(), StandardCharsets.UTF_8);
+		assertFalse(payload.contains(EXCEPTION_TEXT), payload);
+		List<Line> error = capture.at("error");
+		assertEquals(1, error.size(), capture.lines.toString());
+		assertTrue(error.get(0).text().contains("ref=") && error.get(0).text().contains("68f2945f"), error.toString());
+		assertTrue(error.get(0).text().contains(EXCEPTION_TEXT), "the full error is in the server log");
+		assertTrue(capture.at("warn").get(0).text().contains("status=500 unexpectedError [68f2945f]"),
+				capture.at("warn").toString());
+	}
+
+	@Test
+	void anUnexpectedRefusalFromAHandlerGetsTheReferenceAndLogsItsCause() throws Exception {
+		RecordingPublisher publisher = new RecordingPublisher();
+		handler(publisher).messageArrived("diaries/rpc/request", request("{\"function\":\"unexpected\",\"args\":{}}"));
+		assertEquals("{\"code\":500,\"reason\":\"unexpectedError\",\"values\":[\"68f2945f\"]}", statusOf(publisher));
+		List<Line> error = capture.at("error");
+		assertEquals(1, error.size(), capture.lines.toString());
+		assertTrue(error.get(0).text().contains(EXCEPTION_TEXT), error.toString());
+	}
+
+	@Test
+	void anUnknownFunctionIsNamedInItsValueSanitised() throws Exception {
+		RecordingPublisher publisher = new RecordingPublisher();
+		handler(publisher).messageArrived("diaries/rpc/request", request("{\"function\":\"nosuch\",\"args\":{}}"));
+		assertEquals("{\"code\":400,\"reason\":\"functionUnknown\",\"values\":[\"nosuch\"]}", statusOf(publisher));
+	}
+
+	@Test
+	void aMissingFunctionHasItsCode() throws Exception {
+		RecordingPublisher publisher = new RecordingPublisher();
+		handler(publisher).messageArrived("diaries/rpc/request", request("{\"args\":{}}"));
+		assertEquals("{\"code\":400,\"reason\":\"functionMissing\",\"values\":[]}", statusOf(publisher));
 	}
 }

@@ -93,18 +93,18 @@ class ArgumentHandlingTest {
 		assertTrue(probe.seen.containsKey("imageId"));
 		assertNull(probe.seen.get("imageId"));
 		assertFalse(probe.seen.containsKey("pageId"));
-		assertTrue(replyStatus().contains("200"), replyStatus());
+		assertEquals("{\"code\":200,\"reason\":\"success\",\"values\":[]}", replyStatus());
 	}
 
 	@Test
 	void aNullRequiredArgumentGives400WithTheReason() throws Exception {
 		send("{\"function\":\"needsId\",\"args\":{\"id\":null}}");
 
-		assertTrue(replyStatus().contains("400"), replyStatus());
-		assertEquals("\"null argument 'id'\"", replyPayload());
+		assertEquals("{\"code\":400,\"reason\":\"argumentNull\",\"values\":[\"id\"]}", replyStatus());
+		assertEquals("null", replyPayload());
 		List<Line> info = capture.at("info");
 		assertEquals(1, info.size(), capture.lines.toString());
-		assertTrue(info.get(0).text().contains("RPC needsId client=diaries-editor-1 corr=0087abcd status=400 \"null argument 'id'\""),
+		assertTrue(info.get(0).text().contains("RPC needsId client=diaries-editor-1 corr=0087abcd status=400 argumentNull [id] in="),
 				info.get(0).text());
 		assertTrue(capture.at("warn").isEmpty() && capture.at("error").isEmpty(), capture.lines.toString());
 	}
@@ -112,12 +112,11 @@ class ArgumentHandlingTest {
 	@Test
 	void aMissingOrWrongTypeArgumentGives400AndNeverLogsTheValue() throws Exception {
 		send("{\"function\":\"needsId\",\"args\":{}}");
-		assertTrue(replyStatus().contains("400"), replyStatus());
-		assertEquals("\"missing argument 'id'\"", replyPayload());
+		assertEquals("{\"code\":400,\"reason\":\"argumentMissing\",\"values\":[\"id\"]}", replyStatus());
 
 		send("{\"function\":\"needsId\",\"args\":{\"id\":\"" + CANARY + "\"}}");
-		assertTrue(replyStatus().contains("400"), replyStatus());
-		assertEquals("\"argument 'id' must be a number, not a string\"", replyPayload());
+		assertEquals("{\"code\":400,\"reason\":\"argumentWrongType\",\"values\":[\"id\",\"number\",\"string\"]}",
+				replyStatus());
 
 		for (Line line : capture.lines) {
 			assertFalse(line.text().contains(CANARY), line.toString());

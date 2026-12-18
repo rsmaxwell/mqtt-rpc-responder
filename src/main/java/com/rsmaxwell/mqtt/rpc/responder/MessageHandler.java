@@ -21,6 +21,7 @@ import org.slf4j.LoggerFactory;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rsmaxwell.mqtt.rpc.common.Adapter;
+import com.rsmaxwell.mqtt.rpc.common.Reasons;
 import com.rsmaxwell.mqtt.rpc.common.Request;
 import com.rsmaxwell.mqtt.rpc.common.Response;
 import com.rsmaxwell.mqtt.rpc.common.Status;
@@ -36,16 +37,20 @@ import io.jsonwebtoken.ExpiredJwtException;
  * its reply is sent (INFO; WARN for status 500 and above), and at DEBUG the names (never the
  * values) of its arguments. A handler may put its lines in a log group of its own
  * ({@link RequestHandler#getLogGroup()}).
+ *
+ * Reasons (0088-FEAT): every reply carries its {@link Status} (code, reason, values) as the
+ * {@code status} user property, and its payload carries data only. The library's own refusals use
+ * the codes in {@link Reasons}. A failure nobody anticipated is sent as 500 {@code unexpectedError}
+ * with the request's correlation reference (the {@code corr} of the summary line) as its value, and
+ * the exception is logged here with the same reference; its text is never sent.
  */
 public class MessageHandler extends Adapter implements MqttCallback {
 
 	/** Prefix of the logger names used for log groups; see {@link RequestHandler#getLogGroup()}. */
 	public static final String GROUP_LOGGER_PREFIX = "com.rsmaxwell.mqtt.rpc.responder.group.";
 
-	/** The status message of a request whose payload cannot be decoded (no parser text, 0082-DEF). */
-	static final String UNDECODABLE_REQUEST = "invalid request: could not be decoded";
-
 	static final int MAX_REASON_LENGTH = 200;
+	static final int MAX_VALUE_LENGTH = 64;
 	static final int MAX_LOGGED_ARG_NAMES = 50;
 
 	private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z][A-Za-z0-9_]{0,63}");
@@ -158,12 +163,17 @@ public class MessageHandler extends Adapter implements MqttCallback {
 			return;
 		}
 
-		Outcome outcome = getOutcome(message, requestProperties.getUserProperties());
-		Response response = outcome.response() == null
-				? Response.status(Status.INTERNAL_ERROR, "discarding request because response was null")
-				: outcome.response();
+		String corr = correlationOf(correlationData);
+		Outcome outcome = getOutcome(message, requestProperties.getUserProperties(), corr);
+		Response response = outcome.response();
+		if (response == null) {
+			log.error("handler for '{}' returned no response; ref={}", safeFunction(outcome.function()), corr);
+			response = Response.refusal(Status.INTERNAL_ERROR, Reasons.UNEXPECTED_ERROR, corr);
+		}
 
-		MqttMessage responseMessage = getResponseMessage(message, response);
+		Reply reply = getReply(message, response, corr);
+		MqttMessage responseMessage = reply.message();
+		response = reply.response();
 		int outBytes = responseMessage.getPayload() == null ? 0 : responseMessage.getPayload().length;
 
 		try {
@@ -189,7 +199,7 @@ public class MessageHandler extends Adapter implements MqttCallback {
 	private record Outcome(String function, RequestHandler handler, Collection<String> argNames, Response response) {
 	}
 
-	private Outcome getOutcome(MqttMessage requestMessage, List<UserProperty> userProperties) {
+	private Outcome getOutcome(MqttMessage requestMessage, List<UserProperty> userProperties, String corr) {
 
 		byte[] payload = requestMessage.getPayload();
 
@@ -202,61 +212,69 @@ public class MessageHandler extends Adapter implements MqttCallback {
 			// 0082-DEF: parser messages can quote the input (for example an unquoted password),
 			// so neither the reply nor the log carries them; only the exception class is logged.
 			log.debug("request could not be decoded: {}", e.getClass().getSimpleName());
-			return new Outcome(null, null, List.of(), Response.status(Status.BAD_REQUEST, UNDECODABLE_REQUEST));
+			return new Outcome(null, null, List.of(), Response.refusal(Status.BAD_REQUEST, Reasons.REQUEST_UNDECODABLE));
 		}
 
 		if (request == null) {
-			return new Outcome(null, null, List.of(), Response.status(Status.BAD_REQUEST, "missing request"));
+			return new Outcome(null, null, List.of(), Response.refusal(Status.BAD_REQUEST, Reasons.REQUEST_MISSING));
 		}
 
 		String function = request.function();
 		Collection<String> argNames = request.args() == null ? List.of() : request.args().keySet();
 
 		if (function == null) {
-			return new Outcome(null, null, argNames, Response.status(Status.BAD_REQUEST, "missing function"));
+			return new Outcome(null, null, argNames, Response.refusal(Status.BAD_REQUEST, Reasons.FUNCTION_MISSING));
 		}
 
 		if (function.isEmpty()) {
-			return new Outcome(function, null, argNames, Response.status(Status.BAD_REQUEST, "empty function"));
+			return new Outcome(function, null, argNames, Response.refusal(Status.BAD_REQUEST, Reasons.FUNCTION_MISSING));
 		}
 
 		RequestHandler handler = handlers.get(function);
 
 		if (handler == null) {
 			return new Outcome(function, null, argNames,
-					Response.status(Status.BAD_REQUEST, String.format("unexpected function: %s", function)));
+					Response.refusal(Status.BAD_REQUEST, Reasons.FUNCTION_UNKNOWN, sanitiseValue(function)));
 		}
 
 		try {
 			return new Outcome(function, handler, argNames, handler.handleRequest(ctx, request.args(), userProperties));
 		} catch (ExpiredJwtException e) {
-			return new Outcome(function, handler, argNames, Response.status(Status.BAD_REQUEST, e.getMessage()));
+			return new Outcome(function, handler, argNames, Response.refusal(Status.BAD_REQUEST, Reasons.TOKEN_EXPIRED));
 		} catch (RpcStatusException e) {
-			return new Outcome(function, handler, argNames, Response.status(e.getStatus(), e.getMessage()));
+			Status status = e.getStatus();
+			if (status == null) {
+				log.error("refusal without a status while handling '{}'; ref={}", safeFunction(function), corr, e);
+				status = Status.of(Status.INTERNAL_ERROR, Reasons.UNEXPECTED_ERROR, corr);
+			} else if (Reasons.UNEXPECTED_ERROR.equals(status.reason())) {
+				log.error("unexpected error while handling '{}'; ref={}", safeFunction(function), corr,
+						e.getCause() == null ? e : e.getCause());
+				if (status.values().isEmpty()) {
+					status = Status.of(status.code(), status.reason(), corr);
+				}
+			}
+			return new Outcome(function, handler, argNames, Response.status(status, null));
 		} catch (Exception e) {
-			log.error("Unhandled exception while handling request", e);
-			return new Outcome(function, handler, argNames, Response.status(Status.INTERNAL_ERROR, e.getMessage()));
+			log.error("Unhandled exception while handling '{}'; ref={}", safeFunction(function), corr, e);
+			return new Outcome(function, handler, argNames,
+					Response.refusal(Status.INTERNAL_ERROR, Reasons.UNEXPECTED_ERROR, corr));
 		}
 	}
 
-	private MqttMessage getResponseMessage(MqttMessage requestMessage, Response response) {
+	/** The reply message, and the response it was built from (which differs if the payload could not be written). */
+	private record Reply(MqttMessage message, Response response) {
+	}
 
-		byte[] payload = null;
+	private Reply getReply(MqttMessage requestMessage, Response response, String corr) {
+
+		byte[] payload;
 		try {
 			payload = mapper.writeValueAsBytes(response.payload());
 		} catch (Exception e) {
-			log.error("Failed to serialize RPC response", e);
-			Response fallback = Response.status(Status.INTERNAL_ERROR, "Failed to serialize RPC response");
-			try {
-				payload = mapper.writeValueAsBytes(fallback.payload());
-			} catch (Exception fallbackException) {
-				log.error("Failed to serialize fallback RPC response", fallbackException);
-
-				// Last-resort hard-coded JSON. Avoids returning null or crashing
-				// while trying to report an error about error-reporting.
-				String hardcodedFallback = "{\"status\":{\"code\":500,\"message\":\"Failed to serialize RPC response\"}}";
-				payload = hardcodedFallback.getBytes(StandardCharsets.UTF_8);
-			}
+			log.error("Failed to serialize RPC response; ref={}", corr, e);
+			response = new Response(Status.of(Status.INTERNAL_ERROR, Reasons.UNEXPECTED_ERROR, corr), null,
+					response.quit());
+			payload = "null".getBytes(StandardCharsets.UTF_8);
 		}
 
 		int qos = 1;
@@ -269,7 +287,7 @@ public class MessageHandler extends Adapter implements MqttCallback {
 		MqttMessage responseMessage = new MqttMessage(payload);
 		responseMessage.setProperties(properties);
 		responseMessage.setQos(qos);
-		return responseMessage;
+		return new Reply(responseMessage, response);
 	}
 
 	public String getStatusAsJson(Status status) {
@@ -277,7 +295,7 @@ public class MessageHandler extends Adapter implements MqttCallback {
 		try {
 			json = mapper.writer().writeValueAsString(status);
 		} catch (Exception e) {
-			json = "{ \"code\": 500, \"message\": \"internal error\"}";
+			json = "{\"code\":500,\"reason\":\"unexpectedError\",\"values\":[]}";
 		}
 		return json;
 	}
@@ -288,7 +306,7 @@ public class MessageHandler extends Adapter implements MqttCallback {
 	 * DEBUG the argument names. Subclasses that reply to some requests themselves call this so
 	 * that those requests are logged in the same way. Nothing from the payloads or the MQTT
 	 * properties is written except a plain function name, the client part of the reply topic,
-	 * the first characters of the correlation data, the status and its reason, and sizes.
+	 * the first characters of the correlation data, the status with its reason and values, and sizes.
 	 */
 	protected void logRequestSummary(String function, RequestHandler handler, Collection<String> argNames,
 			String responseTopic, byte[] correlationData, Response response, int inBytes, int outBytes,
@@ -300,10 +318,10 @@ public class MessageHandler extends Adapter implements MqttCallback {
 		long millis = (System.nanoTime() - startNanos) / 1_000_000L;
 
 		String line = formatSummary(safeFunction, clientOf(responseTopic), corr, response, inBytes, outBytes, millis);
-		Status status = response == null ? Status.INTERNAL_ERROR : response.status();
+		Status status = response == null ? null : response.status();
 		if (!replySent) {
 			logger.warn(line + " (reply not sent)");
-		} else if (status != null && status.code() >= 500) {
+		} else if (status == null || status.code() >= 500) {
 			logger.warn(line);
 		} else {
 			logger.info(line);
@@ -328,13 +346,13 @@ public class MessageHandler extends Adapter implements MqttCallback {
 
 	static String formatSummary(String function, String client, String corr, Response response, int inBytes,
 			int outBytes, long millis) {
-		Status status = response == null ? Status.INTERNAL_ERROR : response.status();
+		Status status = response == null ? null : response.status();
 		int code = status == null ? 0 : status.code();
 		StringBuilder line = new StringBuilder("RPC ");
 		line.append(function).append(" client=").append(client).append(" corr=").append(corr);
 		line.append(" status=").append(code);
-		if (code != 200) {
-			line.append(" \"").append(sanitiseReason(reasonOf(response, status))).append('"');
+		if (code != Status.OK) {
+			line.append(' ').append(reasonText(status));
 		}
 		line.append(" in=").append(inBytes).append("B out=").append(outBytes).append("B ").append(millis).append("ms");
 		return line.toString();
@@ -355,21 +373,37 @@ public class MessageHandler extends Adapter implements MqttCallback {
 		return "RPC " + function + " corr=" + corr + " args=" + names;
 	}
 
-	/** The reason for a non-200 status: a string payload (the usual error text), else the status message. */
-	private static String reasonOf(Response response, Status status) {
-		if (response != null && response.payload() instanceof String text && !text.isBlank()) {
-			return text;
+	/** The reason and values of a non-200 status for the summary line: {@code argumentNull [id]}. */
+	static String reasonText(Status status) {
+		if (status == null) {
+			return "?";
 		}
-		return status == null || status.message() == null ? "" : status.message();
+		String reason = status.reason() != null && IDENTIFIER.matcher(status.reason()).matches() ? status.reason() : "?";
+		if (status.values().isEmpty()) {
+			return reason;
+		}
+		StringBuilder values = new StringBuilder();
+		for (String value : status.values()) {
+			if (values.length() > 0) {
+				values.append(", ");
+			}
+			values.append(sanitiseValue(value));
+		}
+		String text = values.toString();
+		if (text.length() > MAX_REASON_LENGTH) {
+			text = text.substring(0, MAX_REASON_LENGTH) + "...";
+		}
+		return reason + " [" + text + "]";
 	}
 
-	static String sanitiseReason(String reason) {
-		if (reason == null) {
+	/** A value with control characters and double quotes replaced, at most 64 characters. */
+	static String sanitiseValue(String value) {
+		if (value == null) {
 			return "";
 		}
-		String clean = CONTROL.matcher(reason).replaceAll(" ").replace('"', '\'').strip();
-		if (clean.length() > MAX_REASON_LENGTH) {
-			clean = clean.substring(0, MAX_REASON_LENGTH) + "...";
+		String clean = CONTROL.matcher(value).replaceAll(" ").replace('"', '\'').strip();
+		if (clean.length() > MAX_VALUE_LENGTH) {
+			clean = clean.substring(0, MAX_VALUE_LENGTH) + "...";
 		}
 		return clean;
 	}
