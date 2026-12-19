@@ -429,4 +429,30 @@ class RequestLoggingTest {
 		handler.setMaxRequestBytes(31_457_280);
 		assertEquals(31_457_280, handler.getMaxRequestBytes());
 	}
+
+	// 0091-DEF (0.0.15): a long string near the request limit is read, not refused as undecodable.
+
+	private static MqttMessage withLongString(int length) {
+		return request("{\"function\":\"signin\",\"args\":{\"blob\":\"" + "A".repeat(length) + "\"}}");
+	}
+
+	@Test
+	void aStringLongerThanJacksonsDefaultIsReadUpToTheRequestLimit() throws Exception {
+		RecordingPublisher publisher = new RecordingPublisher();
+		MessageHandler handler = handler(publisher);
+		handler.setMaxRequestBytes(31_457_280);
+		assertEquals(31_457_280, handler.getMaxStringLength());
+
+		handler.messageArrived("diaries/rpc/request", withLongString(21_000_000));
+
+		assertEquals("{\"code\":200,\"reason\":\"success\",\"inserts\":[]}", statusOf(publisher));
+	}
+
+	@Test
+	void theStringLimitIsNeverBelowJacksonsDefault() {
+		MessageHandler handler = new MessageHandler(capture::logger);
+		assertEquals(MessageHandler.DEFAULT_MAX_REQUEST_BYTES, handler.getMaxStringLength());
+		handler.setMaxRequestBytes(1_000);
+		assertEquals(com.fasterxml.jackson.core.StreamReadConstraints.DEFAULT_MAX_STRING_LEN, handler.getMaxStringLength());
+	}
 }

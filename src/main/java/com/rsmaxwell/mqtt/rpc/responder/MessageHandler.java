@@ -19,6 +19,8 @@ import org.eclipse.paho.mqttv5.common.packet.UserProperty;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rsmaxwell.mqtt.rpc.common.Adapter;
 import com.rsmaxwell.mqtt.rpc.common.Reasons;
@@ -71,7 +73,7 @@ public class MessageHandler extends Adapter implements MqttCallback {
 	private MqttAsyncClient listenerClient;
 	private Object ctx;
 	private HashMap<String, RequestHandler> handlers;
-	private ObjectMapper mapper = new ObjectMapper();
+	private volatile ObjectMapper mapper = mapperFor(DEFAULT_MAX_REQUEST_BYTES);
 
 	private Object keepRunning = new Object();
 
@@ -111,6 +113,24 @@ public class MessageHandler extends Adapter implements MqttCallback {
 			throw new IllegalArgumentException("maxRequestBytes must be positive: " + maxRequestBytes);
 		}
 		this.maxRequestBytes = maxRequestBytes;
+		this.mapper = mapperFor(maxRequestBytes);
+	}
+
+	/**
+	 * 0091-DEF (0.0.15): Jackson refuses a single string longer than its default (20,000,000
+	 * characters), which a base64 upload near the request limit exceeds. A string can never be longer
+	 * than the request itself, so allow strings up to the request limit (never below the default).
+	 */
+	static ObjectMapper mapperFor(int maxRequestBytes) {
+		int maxString = Math.max(StreamReadConstraints.DEFAULT_MAX_STRING_LEN, maxRequestBytes);
+		JsonFactory factory = JsonFactory.builder()
+				.streamReadConstraints(StreamReadConstraints.builder().maxStringLength(maxString).build())
+				.build();
+		return new ObjectMapper(factory);
+	}
+
+	int getMaxStringLength() {
+		return mapper.getFactory().streamReadConstraints().getMaxStringLength();
 	}
 
 	public int getMaxRequestBytes() {
