@@ -93,14 +93,14 @@ class ArgumentHandlingTest {
 		assertTrue(probe.seen.containsKey("imageId"));
 		assertNull(probe.seen.get("imageId"));
 		assertFalse(probe.seen.containsKey("pageId"));
-		assertEquals("{\"code\":200,\"reason\":\"success\",\"values\":[]}", replyStatus());
+		assertEquals("{\"code\":200,\"reason\":\"success\",\"inserts\":[]}", replyStatus());
 	}
 
 	@Test
 	void aNullRequiredArgumentGives400WithTheReason() throws Exception {
 		send("{\"function\":\"needsId\",\"args\":{\"id\":null}}");
 
-		assertEquals("{\"code\":400,\"reason\":\"argumentNull\",\"values\":[\"id\"]}", replyStatus());
+		assertEquals("{\"code\":400,\"reason\":\"argumentNull\",\"inserts\":[\"id\"]}", replyStatus());
 		assertEquals("null", replyPayload());
 		List<Line> info = capture.at("info");
 		assertEquals(1, info.size(), capture.lines.toString());
@@ -112,10 +112,10 @@ class ArgumentHandlingTest {
 	@Test
 	void aMissingOrWrongTypeArgumentGives400AndNeverLogsTheValue() throws Exception {
 		send("{\"function\":\"needsId\",\"args\":{}}");
-		assertEquals("{\"code\":400,\"reason\":\"argumentMissing\",\"values\":[\"id\"]}", replyStatus());
+		assertEquals("{\"code\":400,\"reason\":\"argumentMissing\",\"inserts\":[\"id\"]}", replyStatus());
 
 		send("{\"function\":\"needsId\",\"args\":{\"id\":\"" + CANARY + "\"}}");
-		assertEquals("{\"code\":400,\"reason\":\"argumentWrongType\",\"values\":[\"id\",\"number\",\"string\"]}",
+		assertEquals("{\"code\":400,\"reason\":\"argumentWrongType\",\"inserts\":[\"id\",\"number\",\"string\"]}",
 				replyStatus());
 
 		for (Line line : capture.lines) {

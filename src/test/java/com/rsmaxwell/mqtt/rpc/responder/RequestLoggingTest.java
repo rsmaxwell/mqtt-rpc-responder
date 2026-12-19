@@ -144,7 +144,7 @@ class RequestLoggingTest {
 	static final class RefusingHandler extends RequestHandler {
 		@Override
 		public Response handleRequest(Object ctx, Map<String, Object> args, List<UserProperty> userProperties) {
-			throw RpcStatusException.conflict("fragmentChanged", "42");
+			throw RpcStatusException.conflict("fragmentChanged", 42);
 		}
 	}
 
@@ -222,7 +222,7 @@ class RequestLoggingTest {
 
 		String reply = new String(publisher.replies.get(0).getPayload(), StandardCharsets.UTF_8);
 		assertFalse(reply.contains(CANARY_PASSWORD), reply);
-		assertEquals("{\"code\":400,\"reason\":\"requestUndecodable\",\"values\":[]}", statusOf(publisher));
+		assertEquals("{\"code\":400,\"reason\":\"requestUndecodable\",\"inserts\":[]}", statusOf(publisher));
 		capture.assertNoneContain(CANARY_PASSWORD);
 		assertTrue(capture.at("info").get(0).text().contains("RPC ? client=diaries-editor-1797535093460"));
 		assertTrue(capture.at("info").get(0).text().contains("status=400 requestUndecodable in="),
@@ -307,15 +307,15 @@ class RequestLoggingTest {
 	void aSuccessfulReplyHasTheSuccessReason() throws Exception {
 		RecordingPublisher publisher = new RecordingPublisher();
 		handler(publisher).messageArrived("diaries/rpc/request", request("{\"function\":\"health\",\"args\":{}}"));
-		assertEquals("{\"code\":200,\"reason\":\"success\",\"values\":[]}", statusOf(publisher));
+		assertEquals("{\"code\":200,\"reason\":\"success\",\"inserts\":[]}", statusOf(publisher));
 		assertEquals("{\"status\":\"UP\"}", new String(publisher.replies.get(0).getPayload(), StandardCharsets.UTF_8));
 	}
 
 	@Test
-	void aRefusalSendsItsCodeAndValuesAndNoPayloadData() throws Exception {
+	void aRefusalSendsItsCodeAndTypedInsertsAndNoPayloadData() throws Exception {
 		RecordingPublisher publisher = new RecordingPublisher();
 		handler(publisher).messageArrived("diaries/rpc/request", request("{\"function\":\"refusing\",\"args\":{}}"));
-		assertEquals("{\"code\":409,\"reason\":\"fragmentChanged\",\"values\":[\"42\"]}", statusOf(publisher));
+		assertEquals("{\"code\":409,\"reason\":\"fragmentChanged\",\"inserts\":[42]}", statusOf(publisher));
 		assertEquals("null", new String(publisher.replies.get(0).getPayload(), StandardCharsets.UTF_8));
 		assertTrue(capture.at("info").get(0).text().contains("status=409 fragmentChanged [42] in="),
 				capture.at("info").toString());
@@ -327,7 +327,7 @@ class RequestLoggingTest {
 		RecordingPublisher publisher = new RecordingPublisher();
 		handler(publisher).messageArrived("diaries/rpc/request", request("{\"function\":\"throwing\",\"args\":{}}"));
 		String status = statusOf(publisher);
-		assertEquals("{\"code\":500,\"reason\":\"unexpectedError\",\"values\":[\"68f2945f\"]}", status);
+		assertEquals("{\"code\":500,\"reason\":\"unexpectedError\",\"inserts\":[\"68f2945f\"]}", status);
 		String payload = new String(publisher.replies.get(0).getPayload(), StandardCharsets.UTF_8);
 		assertFalse(payload.contains(EXCEPTION_TEXT), payload);
 		List<Line> error = capture.at("error");
@@ -342,7 +342,7 @@ class RequestLoggingTest {
 	void anUnexpectedRefusalFromAHandlerGetsTheReferenceAndLogsItsCause() throws Exception {
 		RecordingPublisher publisher = new RecordingPublisher();
 		handler(publisher).messageArrived("diaries/rpc/request", request("{\"function\":\"unexpected\",\"args\":{}}"));
-		assertEquals("{\"code\":500,\"reason\":\"unexpectedError\",\"values\":[\"68f2945f\"]}", statusOf(publisher));
+		assertEquals("{\"code\":500,\"reason\":\"unexpectedError\",\"inserts\":[\"68f2945f\"]}", statusOf(publisher));
 		List<Line> error = capture.at("error");
 		assertEquals(1, error.size(), capture.lines.toString());
 		assertTrue(error.get(0).text().contains(EXCEPTION_TEXT), error.toString());
@@ -352,13 +352,13 @@ class RequestLoggingTest {
 	void anUnknownFunctionIsNamedInItsValueSanitised() throws Exception {
 		RecordingPublisher publisher = new RecordingPublisher();
 		handler(publisher).messageArrived("diaries/rpc/request", request("{\"function\":\"nosuch\",\"args\":{}}"));
-		assertEquals("{\"code\":400,\"reason\":\"functionUnknown\",\"values\":[\"nosuch\"]}", statusOf(publisher));
+		assertEquals("{\"code\":400,\"reason\":\"functionUnknown\",\"inserts\":[\"nosuch\"]}", statusOf(publisher));
 	}
 
 	@Test
 	void aMissingFunctionHasItsCode() throws Exception {
 		RecordingPublisher publisher = new RecordingPublisher();
 		handler(publisher).messageArrived("diaries/rpc/request", request("{\"args\":{}}"));
-		assertEquals("{\"code\":400,\"reason\":\"functionMissing\",\"values\":[]}", statusOf(publisher));
+		assertEquals("{\"code\":400,\"reason\":\"functionMissing\",\"inserts\":[]}", statusOf(publisher));
 	}
 }

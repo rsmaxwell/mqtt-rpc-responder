@@ -38,10 +38,10 @@ import io.jsonwebtoken.ExpiredJwtException;
  * values) of its arguments. A handler may put its lines in a log group of its own
  * ({@link RequestHandler#getLogGroup()}).
  *
- * Reasons (0088-FEAT): every reply carries its {@link Status} (code, reason, values) as the
+ * Reasons (0088-FEAT; typed inserts 0090-CHG): every reply carries its {@link Status} (code, reason, inserts) as the
  * {@code status} user property, and its payload carries data only. The library's own refusals use
  * the codes in {@link Reasons}. A failure nobody anticipated is sent as 500 {@code unexpectedError}
- * with the request's correlation reference (the {@code corr} of the summary line) as its value, and
+ * with the request's correlation reference (the {@code corr} of the summary line) as its insert, and
  * the exception is logged here with the same reference; its text is never sent.
  */
 public class MessageHandler extends Adapter implements MqttCallback {
@@ -249,7 +249,7 @@ public class MessageHandler extends Adapter implements MqttCallback {
 			} else if (Reasons.UNEXPECTED_ERROR.equals(status.reason())) {
 				log.error("unexpected error while handling '{}'; ref={}", safeFunction(function), corr,
 						e.getCause() == null ? e : e.getCause());
-				if (status.values().isEmpty()) {
+				if (status.inserts().isEmpty()) {
 					status = Status.of(status.code(), status.reason(), corr);
 				}
 			}
@@ -295,7 +295,7 @@ public class MessageHandler extends Adapter implements MqttCallback {
 		try {
 			json = mapper.writer().writeValueAsString(status);
 		} catch (Exception e) {
-			json = "{\"code\":500,\"reason\":\"unexpectedError\",\"values\":[]}";
+			json = "{\"code\":500,\"reason\":\"unexpectedError\",\"inserts\":[]}";
 		}
 		return json;
 	}
@@ -306,7 +306,7 @@ public class MessageHandler extends Adapter implements MqttCallback {
 	 * DEBUG the argument names. Subclasses that reply to some requests themselves call this so
 	 * that those requests are logged in the same way. Nothing from the payloads or the MQTT
 	 * properties is written except a plain function name, the client part of the reply topic,
-	 * the first characters of the correlation data, the status with its reason and values, and sizes.
+	 * the first characters of the correlation data, the status with its reason and inserts, and sizes.
 	 */
 	protected void logRequestSummary(String function, RequestHandler handler, Collection<String> argNames,
 			String responseTopic, byte[] correlationData, Response response, int inBytes, int outBytes,
@@ -373,21 +373,21 @@ public class MessageHandler extends Adapter implements MqttCallback {
 		return "RPC " + function + " corr=" + corr + " args=" + names;
 	}
 
-	/** The reason and values of a non-200 status for the summary line: {@code argumentNull [id]}. */
+	/** The reason and inserts of a non-200 status for the summary line: {@code fieldTooShort [username, 3]}. */
 	static String reasonText(Status status) {
 		if (status == null) {
 			return "?";
 		}
 		String reason = status.reason() != null && IDENTIFIER.matcher(status.reason()).matches() ? status.reason() : "?";
-		if (status.values().isEmpty()) {
+		if (status.inserts().isEmpty()) {
 			return reason;
 		}
 		StringBuilder values = new StringBuilder();
-		for (String value : status.values()) {
+		for (Object value : status.inserts()) {
 			if (values.length() > 0) {
 				values.append(", ");
 			}
-			values.append(sanitiseValue(value));
+			values.append(sanitiseValue(String.valueOf(value)));
 		}
 		String text = values.toString();
 		if (text.length() > MAX_REASON_LENGTH) {
