@@ -361,4 +361,72 @@ class RequestLoggingTest {
 		handler(publisher).messageArrived("diaries/rpc/request", request("{\"args\":{}}"));
 		assertEquals("{\"code\":400,\"reason\":\"functionMissing\",\"inserts\":[]}", statusOf(publisher));
 	}
+
+	// 0091-DEF: an oversized request is refused with a reason, not dropped in silence.
+
+	@Test
+	void anOversizedRequestIsRefusedWithTheLimitAndItsSize() throws Exception {
+		RecordingPublisher publisher = new RecordingPublisher();
+		MessageHandler handler = handler(publisher);
+		handler.setMaxRequestBytes(100);
+		MqttMessage big = request(SIGNIN + " ".repeat(200));
+		int size = big.getPayload().length;
+
+		handler.messageArrived("diaries/rpc/request", big);
+
+		assertEquals(1, publisher.replies.size(), "the caller gets a reply");
+		assertEquals("{\"code\":413,\"reason\":\"requestTooLarge\",\"inserts\":[100," + size + "]}",
+				statusOf(publisher));
+		assertEquals("null", new String(publisher.replies.get(0).getPayload(), StandardCharsets.UTF_8));
+		List<Line> warn = capture.at("warn");
+		assertEquals(1, warn.size(), capture.lines.toString());
+		assertTrue(warn.get(0).text().contains("refusing oversized request"), warn.toString());
+		assertTrue(warn.get(0).text().contains(" " + size + " 100 diaries/rpc/request"), warn.toString());
+		assertTrue(warn.get(0).text().contains("68f2945f"), warn.toString());
+		List<Line> info = capture.at("info");
+		assertEquals(1, info.size(), capture.lines.toString());
+		assertTrue(info.get(0).text().contains("RPC ? client=diaries-editor-1797535093460 corr=68f2945f status=413 requestTooLarge [100, "
+				+ size + "]"), info.toString());
+		capture.assertNoneContain(CANARY_PASSWORD);
+		capture.assertNoneContain(CANARY_TOKEN);
+	}
+
+	@Test
+	void aRequestAtTheLimitIsHandledNormally() throws Exception {
+		RecordingPublisher publisher = new RecordingPublisher();
+		MessageHandler handler = handler(publisher);
+		MqttMessage message = request(SIGNIN);
+		handler.setMaxRequestBytes(message.getPayload().length);
+		handler.messageArrived("diaries/rpc/request", message);
+		assertEquals("{\"code\":200,\"reason\":\"success\",\"inserts\":[]}", statusOf(publisher));
+	}
+
+	@Test
+	void anOversizedRequestWithNoReplyTopicIsDroppedAndLogged() throws Exception {
+		RecordingPublisher publisher = new RecordingPublisher();
+		MessageHandler handler = handler(publisher);
+		handler.setMaxRequestBytes(10);
+		MqttMessage big = request(SIGNIN);
+		big.getProperties().setResponseTopic(null);
+
+		handler.messageArrived("diaries/rpc/request", big);
+
+		assertTrue(publisher.replies.isEmpty());
+		List<Line> warn = capture.at("warn");
+		assertEquals(1, warn.size(), capture.lines.toString());
+		assertTrue(warn.get(0).text().contains("dropping request with no responseTopic"), warn.toString());
+		assertTrue(warn.get(0).text().contains("and oversized: " + big.getPayload().length + " bytes > limit 10"),
+				warn.toString());
+		capture.assertNoneContain(CANARY_PASSWORD);
+	}
+
+	@Test
+	void theRequestLimitDefaultsTo20MiBAndMustBePositive() {
+		MessageHandler handler = new MessageHandler(capture::logger);
+		assertEquals(20 * 1024 * 1024, handler.getMaxRequestBytes());
+		assertEquals(MessageHandler.DEFAULT_MAX_REQUEST_BYTES, handler.getMaxRequestBytes());
+		assertThrows(IllegalArgumentException.class, () -> handler.setMaxRequestBytes(0));
+		handler.setMaxRequestBytes(31_457_280);
+		assertEquals(31_457_280, handler.getMaxRequestBytes());
+	}
 }

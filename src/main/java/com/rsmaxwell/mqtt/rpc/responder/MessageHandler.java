@@ -58,7 +58,10 @@ public class MessageHandler extends Adapter implements MqttCallback {
 	private static final Pattern CORRELATION = Pattern.compile("[A-Za-z0-9-]{1,8}");
 	private static final Pattern CONTROL = Pattern.compile("\\p{Cntrl}");
 
-	private static final int MAX_REQUEST_BYTES = 20 * 1024 * 1024; // e.g. 20 MiB
+	/** The default largest request payload accepted, in bytes (20 MiB). See {@link #setMaxRequestBytes}. */
+	public static final int DEFAULT_MAX_REQUEST_BYTES = 20 * 1024 * 1024;
+
+	private volatile int maxRequestBytes = DEFAULT_MAX_REQUEST_BYTES;
 
 	private final Function<String, Logger> loggerFactory;
 	private final Logger log;
@@ -98,6 +101,27 @@ public class MessageHandler extends Adapter implements MqttCallback {
 		handlers.put(key, handler);
 	}
 
+	/**
+	 * 0091-DEF: sets the largest request payload accepted, in bytes. A larger request is refused with
+	 * 413 {@code requestTooLarge} (maximum, actual) when it names a reply topic and correlation data,
+	 * and is otherwise logged and dropped. Keep it below the broker's maximum packet size.
+	 */
+	public void setMaxRequestBytes(int maxRequestBytes) {
+		if (maxRequestBytes <= 0) {
+			throw new IllegalArgumentException("maxRequestBytes must be positive: " + maxRequestBytes);
+		}
+		this.maxRequestBytes = maxRequestBytes;
+	}
+
+	public int getMaxRequestBytes() {
+		return maxRequestBytes;
+	}
+
+	/** 0091-DEF: added to a drop warning when the dropped request was also too large. */
+	static String oversizeNote(int bytes, int limit) {
+		return bytes > limit ? " (and oversized: " + bytes + " bytes > limit " + limit + ")" : "";
+	}
+
 	public void setPublisherClient(MqttAsyncClient client) {
 		this.publisherClient = client;
 	}
@@ -135,36 +159,43 @@ public class MessageHandler extends Adapter implements MqttCallback {
 			return;
 		}
 
-		if (payload.length > MAX_REQUEST_BYTES) {
-			log.warn("dropping oversized request: {} bytes > limit {} on topic {}", payload.length, MAX_REQUEST_BYTES, topic);
-			return;
-		}
+		int limit = maxRequestBytes;
+		boolean oversized = payload.length > limit;
 
 		MqttProperties requestProperties = message.getProperties();
 		if (requestProperties == null) {
-			log.warn("dropping request with no properties");
+			log.warn("dropping request with no properties{}", oversizeNote(payload.length, limit));
 			return;
 		}
 
 		byte[] correlationData = requestProperties.getCorrelationData();
 		if (correlationData == null) {
-			log.warn("dropping request with no correlationData");
+			log.warn("dropping request with no correlationData{}", oversizeNote(payload.length, limit));
 			return;
 		}
 
 		String responseTopic = requestProperties.getResponseTopic();
 		if (responseTopic == null) {
-			log.warn("dropping request with no responseTopic");
+			log.warn("dropping request with no responseTopic{}", oversizeNote(payload.length, limit));
 			return;
 		}
 
 		if (responseTopic.length() <= 0) {
-			log.warn("dropping request with empty responseTopic");
+			log.warn("dropping request with empty responseTopic{}", oversizeNote(payload.length, limit));
 			return;
 		}
 
 		String corr = correlationOf(correlationData);
-		Outcome outcome = getOutcome(message, requestProperties.getUserProperties(), corr);
+		Outcome outcome;
+		if (oversized) {
+			// 0091-DEF: refuse without reading the payload, so the caller is not left waiting.
+			log.warn("refusing oversized request: {} bytes > limit {} on topic {}; ref={}", payload.length, limit, topic,
+					corr);
+			outcome = new Outcome(null, null, List.of(), Response.refusal(Status.PAYLOAD_TOO_LARGE,
+					Reasons.REQUEST_TOO_LARGE, (long) limit, (long) payload.length));
+		} else {
+			outcome = getOutcome(message, requestProperties.getUserProperties(), corr);
+		}
 		Response response = outcome.response();
 		if (response == null) {
 			log.error("handler for '{}' returned no response; ref={}", safeFunction(outcome.function()), corr);
